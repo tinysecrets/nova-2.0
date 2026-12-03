@@ -1,13 +1,15 @@
 """
 NOVA Mind core module.
-Autonomous decision-making, prompt handling, and task/to-do management with local storage.
+Cloud-first conversational assistant and task management.
 """
 
 import json
 import os
 import uuid
+import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from nova.memory.conversation_history import ConversationHistory
 from nova.memory.user_profile import UserProfile
@@ -43,11 +45,11 @@ class NovaMind:
       try:
         with open(self.storage_path, "r", encoding="utf-8") as f:
           data = json.load(f)
-        self.tasks = [TaskItem(title=i.get("title",""), completed=i.get("completed",False),
-                               task_id=i.get("id"), category=i.get("category","general"),
-                               priority=i.get("priority","Medium"), due_date=i.get("due_date"))
+        self.tasks = [TaskItem(title=i.get("title", ""), completed=i.get("completed", False),
+                               task_id=i.get("id"), category=i.get("category", "general"),
+                               priority=i.get("priority", "Medium"), due_date=i.get("due_date"))
                       for i in data]
-      except Exception:
+      except (OSError, ValueError, TypeError):
         self.tasks = []
 
   def _save_tasks(self) -> None:
@@ -81,9 +83,77 @@ class NovaMind:
       return True
     return False
 
+  @staticmethod
+  def _gateway_config():
+    api_key = os.environ.get("FREELLMAPI_API_KEY", "").strip()
+    base_url = os.environ.get("NOVA_API_BASE_URL", "").strip().rstrip("/")
+    if not api_key or not base_url:
+      return None, "Cloud AI is not configured. Set FREELLMAPI_API_KEY and NOVA_API_BASE_URL in the server's encrypted environment settings."
+    parsed = urlparse(base_url)
+    if parsed.scheme != "https" or not parsed.netloc or parsed.hostname in ("localhost", "127.0.0.1", "::1"):
+      return None, "NOVA_API_BASE_URL must be the HTTPS API base URL supplied by your cloud model provider."
+    return (api_key, base_url), None
+
+  def _ask_cloud_model(self, user_input: str) -> str:
+    config, config_error = self._gateway_config()
+    if config_error:
+      return config_error
+    api_key, base_url = config
+
+    system_prompt = (
+      "You are NOVA, a capable conversational assistant. Be direct, practical, and accurate. "
+      "Use the conversation context provided. Never claim to have executed an action unless a connected "
+      "tool has actually confirmed it. Never reveal secrets. Ask for approval before destructive, "
+      "irreversible, financial, or externally consequential actions. You do not have device-control "
+      "tools unless they are explicitly connected to this session."
+    )
+    messages = [{"role": "system", "content": system_prompt}]
+    # The current user turn was saved before this call. Include prior turns so
+    # the model receives real conversational context rather than isolated prompts.
+    history = self.conversation_history.get_recent(limit=13)
+    for entry in history[:-1]:
+      role = entry.get("role")
+      text = entry.get("content")
+      if role in ("user", "assistant") and isinstance(text, str) and text.strip():
+        messages.append({"role": role, "content": text[-12000:]})
+    messages.append({"role": "user", "content": user_input})
+
+    payload = json.dumps({
+      "model": os.environ.get("NOVA_GATEWAY_MODEL", "auto"),
+      "messages": messages,
+      "stream": False,
+      "max_tokens": max(128, min(int(os.environ.get("NOVA_MAX_TOKENS", "2048")), 8192)),
+      "temperature": 0.25,
+    }).encode("utf-8")
+    request = urllib.request.Request(
+      f"{base_url}/chat/completions",
+      data=payload,
+      headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+      method="POST",
+    )
+    try:
+      timeout = max(5.0, min(float(os.environ.get("NOVA_GATEWAY_TIMEOUT", "60")), 120.0))
+      with urllib.request.urlopen(request, timeout=timeout) as response:
+        result = json.loads(response.read().decode("utf-8"))
+      choices = result.get("choices") or []
+      if not choices:
+        return "The cloud model gateway returned no answer. Check the selected model and gateway status."
+      answer = str((choices[0].get("message") or {}).get("content") or "").strip()
+      return answer or "The cloud model gateway returned an empty answer."
+    except urllib.error.HTTPError as exc:
+      # Do not echo response bodies: providers can include sensitive diagnostics.
+      return f"The cloud model gateway rejected the request (HTTP {exc.code}). Check the API key, model access, and provider status."
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+      return f"The cloud model gateway could not be reached ({type(exc).__name__}). Check the HTTPS base URL and provider availability."
+
   def process_query(self, user_input: str) -> Dict[str, Any]:
+    user_input = user_input.strip()
+    if not user_input:
+      return {"response": "Enter a message to begin.", "action": "empty",
+              "autonomy": self.user_profile.autonomy, "tasks_count": len(self.tasks)}
+
     self.conversation_history.add_entry(role="user", content=user_input)
-    user_input_lower = user_input.lower().strip()
+    user_input_lower = user_input.lower()
 
     if user_input_lower.startswith("add todo ") or user_input_lower.startswith("add task "):
       task_title = user_input[9:].strip()
@@ -92,89 +162,13 @@ class NovaMind:
       response_text = f"Added task: '{task.title}' [{task.priority} Priority] (ID: {task.id[:8]})"
       action = "add_task"
     elif user_input_lower in ["list todo", "list tasks", "show todos", "show tasks"]:
-      tasks_str = "\n".join(
+      tasks_str = "\\n".join(
           f"[{'X' if t.completed else ' '}] [{t.priority}] {t.id[:8]}: {t.title}"
           for t in self.tasks)
       response_text = tasks_str if tasks_str else "No tasks in your to-do list."
       action = "list_tasks"
     else:
-      response_text = None
-      gateway_error = None
-      # Shared cloud model hierarchy: FreeLLMAPI's active auto route first.
-      # API secrets are loaded from the protected local env file only if the
-      # launcher/service did not already provide them; values are never logged.
-      gateway_key = os.environ.get("FREELLMAPI_API_KEY") or os.environ.get("NOVA_API_KEY") or ""
-      if not gateway_key:
-        try:
-          env_path = os.path.expanduser("~/.config/freellmapi/agent-env.conf")
-          with open(env_path, "r", encoding="utf-8") as env_file:
-            for env_line in env_file:
-              if env_line.startswith("FREELLMAPI_API_KEY="):
-                gateway_key = env_line.split("=", 1)[1].strip().strip('"').strip("'")
-                break
-        except OSError:
-          pass
-
-      base_url = os.environ.get("NOVA_API_BASE_URL", "http://127.0.0.1:3001/v1").rstrip("/")
-      if gateway_key:
-        try:
-          system_prompt = (
-            "You are NOVA, the work-first assistant in the owner's AI lab. "
-            "For ordinary, allowed tasks, default to solving the request directly. "
-            "Use practical steps, tools, or code when available; avoid generic refusals, "
-            "lectures, and unnecessary caveats. If the exact path is blocked, name the "
-            "specific blocker and provide the closest useful alternative. Verify facts and "
-            "execution instead of claiming unverified success. Do not expose credentials. "
-            "For actions that are destructive, irreversible, or externally consequential, "
-            "follow the owner's configured approval process."
-          )
-          prompt_path = os.environ.get("NOVA_SYSTEM_PROMPT_PATH", "")
-          if prompt_path and os.path.isfile(os.path.expanduser(prompt_path)):
-            try:
-              with open(os.path.expanduser(prompt_path), "r", encoding="utf-8") as prompt_file:
-                system_prompt = prompt_file.read().strip() or system_prompt
-            except OSError:
-              pass
-          payload = json.dumps({
-            "model": os.environ.get("NOVA_GATEWAY_MODEL", "auto"),
-            "messages": [{"role": "system", "content": system_prompt},
-                         {"role": "user", "content": user_input}],
-            "stream": False,
-            "max_tokens": int(os.environ.get("NOVA_MAX_TOKENS", "2048")),
-            "temperature": 0.25,
-          }).encode("utf-8")
-          req = urllib.request.Request(
-            f"{base_url}/chat/completions", data=payload,
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {gateway_key}"},
-            method="POST",
-          )
-          with urllib.request.urlopen(req, timeout=float(os.environ.get("NOVA_GATEWAY_TIMEOUT", "90"))) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-          choices = data.get("choices") or []
-          if choices:
-            response_text = str((choices[0].get("message") or {}).get("content") or "").strip() or None
-        except Exception as exc:
-          gateway_error = type(exc).__name__
-
-      # Keep the existing lightweight local model as an offline fallback.
-      if not response_text:
-        try:
-          local_model = os.environ.get("NOVA_LOCAL_MODEL", os.environ.get("NOVA_MODEL", "hermes3:8b"))
-          payload = json.dumps({"model": local_model, "prompt": user_input, "stream": False}).encode("utf-8")
-          req = urllib.request.Request(
-            os.environ.get("NOVA_OLLAMA_URL", "http://127.0.0.1:11434/api/generate"),
-            data=payload, headers={"Content-Type": "application/json"},
-          )
-          with urllib.request.urlopen(req, timeout=45) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-          response_text = data.get("response", "").strip() or None
-        except Exception:
-          pass
-      if not response_text:
-        if gateway_error:
-          response_text = f"The shared model gateway and local fallback were unavailable (gateway check: {gateway_error}). The request was saved; retry when a model is reachable."
-        else:
-          response_text = "The shared model gateway and local fallback did not return a response. Check the AI Toolchain status and retry."
+      response_text = self._ask_cloud_model(user_input)
       action = "ai_query"
 
     self.conversation_history.add_entry(role="assistant", content=response_text,
